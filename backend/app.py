@@ -8,28 +8,32 @@ and returns backup job statistics.
 import os
 import re
 import json
+import logging
 import subprocess
 import uuid
 from datetime import datetime
 from pathlib import Path
 from collections import defaultdict
-from base64 import urlsafe_b64encode, urlsafe_b64decode
 
 from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from cryptography.hazmat.primitives import hashes
-
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
 app = Flask(__name__)
 CORS(app)
 
+# ── Logging ───────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger(__name__)
+
 # ── Paths ────────────────────────────────────────────────────
 DATA_DIR   = Path(os.getenv("DATA_DIR",   "/data"))
 MOUNT_BASE = Path(os.getenv("MOUNT_BASE", "/mnt/shares"))
-SHARES_DB  = DATA_DIR / "shares.enc"        # encrypted share store
-KEY_FILE   = DATA_DIR / ".keyfile"          # Fernet key (600 perms)
+SHARES_DB  = DATA_DIR / "shares.enc"
+KEY_FILE   = DATA_DIR / ".keyfile"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 MOUNT_BASE.mkdir(parents=True, exist_ok=True)
@@ -45,7 +49,6 @@ TREND_THRESHOLD_PCT = float(os.getenv("TREND_THRESHOLD_PCT", "5"))
 # ════════════════════════════════════════════════════════════
 
 def _get_fernet() -> Fernet:
-    """Load or generate the Fernet key used to encrypt credentials."""
     if KEY_FILE.exists():
         key = KEY_FILE.read_bytes()
     else:
@@ -54,52 +57,50 @@ def _get_fernet() -> Fernet:
         KEY_FILE.chmod(0o600)
     return Fernet(key)
 
-
-def _encrypt(data: dict) -> bytes:
+def _encrypt(data) -> bytes:
     return _get_fernet().encrypt(json.dumps(data).encode())
 
-
-def _decrypt(data: bytes) -> dict:
+def _decrypt(data: bytes):
     return json.loads(_get_fernet().decrypt(data))
 
 
 # ════════════════════════════════════════════════════════════
 #  Share store  (encrypted JSON on disk)
 # ════════════════════════════════════════════════════════════
-# Schema per share entry:
-# {
-#   "id":         str  (uuid4),
-#   "label":      str  (friendly name),
-#   "unc":        str  (//SERVER/Share),
-#   "username":   str,
-#   "password":   str,
-#   "domain":     str  (optional),
-#   "smb_vers":   str  (e.g. "3.0"),
-#   "mount_point":str  (/mnt/shares/<id>),
-#   "mounted":    bool,
-#   "error":      str | None,
-# }
 
-def load_shares() -> list[dict]:
+def load_shares() -> list:
     if not SHARES_DB.exists():
         return []
     try:
         return _decrypt(SHARES_DB.read_bytes())
-    except Exception:
+    except Exception as e:
+        log.error("Failed to load shares: %s", e)
         return []
 
-
-def save_shares(shares: list[dict]):
+def save_shares(shares: list):
     SHARES_DB.write_bytes(_encrypt(shares))
     SHARES_DB.chmod(0o600)
 
-
-def find_share(share_id: str) -> tuple[int, dict | None]:
+def find_share(share_id: str):
     shares = load_shares()
     for i, s in enumerate(shares):
         if s["id"] == share_id:
             return i, s
     return -1, None
+
+def normalise_unc(raw: str) -> str:
+    """
+    Accept any of:
+      \\SERVER\Share  \\\\SERVER\\Share  //SERVER/Share  SERVER/Share
+    Returns //SERVER/Share or raises ValueError.
+    """
+    unc = raw.strip().replace("\\", "/")
+    unc = unc.strip("/")
+    if not re.match(r'^[^/\s]+/[^\s]+', unc):
+        raise ValueError(
+            f"Invalid UNC path '{raw}' — expected \\\\SERVER\\ShareName or //SERVER/ShareName"
+        )
+    return f"//{unc}"
 
 
 # ════════════════════════════════════════════════════════════
@@ -113,47 +114,62 @@ def _is_mounted(path: str) -> bool:
     )
     return result.returncode == 0
 
-
-def mount_share(share: dict) -> tuple[bool, str]:
-    """Mount a CIFS share. Returns (success, error_message)."""
+def mount_share(share: dict):
     mp = Path(share["mount_point"])
     mp.mkdir(parents=True, exist_ok=True)
 
     if _is_mounted(str(mp)):
+        log.info("Share '%s' already mounted at %s", share["label"], mp)
         return True, ""
 
-    unc = share["unc"].replace("\\", "/").lstrip("/")
-    unc = f"//{unc}"
+    try:
+        unc = normalise_unc(share["unc"])
+    except ValueError as e:
+        log.error("Bad UNC for share '%s': %s", share["label"], e)
+        return False, str(e)
 
-    opts = [
+    log.info("Mounting %s → %s", unc, mp)
+
+    base_opts = [
         f"username={share['username']}",
         f"password={share['password']}",
-        f"vers={share.get('smb_vers', '3.0')}",
         "ro",
         "nobrl",
         "_netdev",
+        "soft",
+        "uid=0",
+        "gid=0",
     ]
     if share.get("domain"):
-        opts.insert(2, f"domain={share['domain']}")
+        base_opts.insert(2, f"domain={share['domain']}")
 
-    cmd = ["mount", "-t", "cifs", unc, str(mp), "-o", ",".join(opts)]
+    # Try configured SMB version first, then fall back
+    requested = share.get("smb_vers", "3.0")
+    versions  = [requested] + [v for v in ["3.0", "2.1", "2.0"] if v != requested]
 
-    try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=30
-        )
-        if result.returncode == 0:
-            return True, ""
-        err = result.stderr.strip() or result.stdout.strip() or "Unknown mount error"
-        return False, err
-    except subprocess.TimeoutExpired:
-        return False, "Mount timed out after 30 seconds"
-    except Exception as e:
-        return False, str(e)
+    last_err = "Unknown mount error"
+    for vers in versions:
+        opts = base_opts + [f"vers={vers}"]
+        cmd  = ["mount", "-t", "cifs", unc, str(mp), "-o", ",".join(opts)]
+        log.info("Trying SMB %s for %s", vers, unc)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if result.returncode == 0:
+                log.info("Mounted %s OK (SMB %s)", unc, vers)
+                return True, ""
+            last_err = result.stderr.strip() or result.stdout.strip() or "Unknown mount error"
+            log.warning("SMB %s failed for %s: %s", vers, unc, last_err)
+        except subprocess.TimeoutExpired:
+            last_err = f"Mount timed out after 30s (SMB {vers})"
+            log.warning(last_err)
+        except Exception as e:
+            last_err = str(e)
+            log.error("Mount exception: %s", e)
 
+    log.error("All SMB versions failed for %s: %s", unc, last_err)
+    return False, last_err
 
-def unmount_share(mount_point: str) -> tuple[bool, str]:
-    """Unmount a CIFS share."""
+def unmount_share(mount_point: str):
     if not _is_mounted(mount_point):
         return True, ""
     try:
@@ -169,16 +185,19 @@ def unmount_share(mount_point: str) -> tuple[bool, str]:
     except Exception as e:
         return False, str(e)
 
-
 def remount_all():
-    """Called at startup — re-mount all stored shares."""
-    shares  = load_shares()
+    shares = load_shares()
+    if not shares:
+        log.info("No shares configured yet.")
+        return
+    log.info("Remounting %d share(s) on startup…", len(shares))
     changed = False
     for s in shares:
         ok, err = mount_share(s)
         s["mounted"] = ok
         s["error"]   = err if not ok else None
         changed = True
+        log.info("Share '%s': %s", s["label"], "OK" if ok else f"FAILED — {err}")
     if changed:
         save_shares(shares)
 
@@ -193,8 +212,7 @@ def strip_date_suffix(name: str) -> str:
     s = re.sub(r'[_\-]\d+$',    '', s)
     return s.strip("-_") or name
 
-
-def scan_vbk_files(root: str) -> list[dict] | dict:
+def scan_vbk_files(root: str):
     results = []
     try:
         for entry in Path(root).rglob("*.vbk"):
@@ -214,8 +232,7 @@ def scan_vbk_files(root: str) -> list[dict] | dict:
         return {"error": str(e)}
     return results
 
-
-def build_jobs(files: list[dict]) -> list[dict]:
+def build_jobs(files: list) -> list:
     now    = datetime.now()
     groups = defaultdict(list)
     for f in files:
@@ -272,8 +289,7 @@ def build_jobs(files: list[dict]) -> list[dict]:
 
     return sorted(jobs, key=lambda x: x["days_since_backup"], reverse=True)
 
-
-def find_true_duplicates(files: list[dict]) -> list[dict]:
+def find_true_duplicates(files: list) -> list:
     key_map = defaultdict(list)
     for f in files:
         key_map[f"{f['name']}|{f['size_bytes']}|{f['mtime']}"].append(f)
@@ -288,7 +304,6 @@ def find_true_duplicates(files: list[dict]) -> list[dict]:
         }
         for g in key_map.values() if len(g) > 1
     ]
-
 
 def scan_folder(share: dict) -> dict:
     path  = share["mount_point"]
@@ -342,7 +357,6 @@ def scan_folder(share: dict) -> dict:
 def health():
     return jsonify({"status": "ok", "timestamp": datetime.now().isoformat()})
 
-
 @app.route("/api/config")
 def config():
     return jsonify({
@@ -351,16 +365,11 @@ def config():
         "trend_threshold_pct": TREND_THRESHOLD_PCT,
     })
 
-
-# ── Share management ─────────────────────────────────────────
-
 @app.route("/api/shares", methods=["GET"])
 def list_shares():
-    """Return all shares (credentials redacted)."""
     shares = load_shares()
-    safe   = []
-    for s in shares:
-        safe.append({
+    return jsonify([
+        {
             "id":          s["id"],
             "label":       s["label"],
             "unc":         s["unc"],
@@ -370,13 +379,12 @@ def list_shares():
             "mount_point": s["mount_point"],
             "mounted":     s.get("mounted", False),
             "error":       s.get("error"),
-        })
-    return jsonify(safe)
-
+        }
+        for s in shares
+    ])
 
 @app.route("/api/shares", methods=["POST"])
 def add_share():
-    """Add a new share, mount it immediately, and persist credentials."""
     body = request.get_json(force=True)
 
     required = ["label", "unc", "username", "password"]
@@ -384,23 +392,23 @@ def add_share():
     if missing:
         return jsonify({"error": f"Missing fields: {', '.join(missing)}"}), 400
 
-    # Normalise UNC — accept \\SERVER\Share or //SERVER/Share
-    unc = body["unc"].replace("\\", "/").strip("/")
-    if not re.match(r'^[^/]+/.+', unc):
-        return jsonify({"error": "Invalid UNC path — expected \\\\SERVER\\Share"}), 400
+    try:
+        unc = normalise_unc(body["unc"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    log.info("Adding share: label=%s unc=%s", body["label"], unc)
 
     share_id = str(uuid.uuid4())
-    mp       = str(MOUNT_BASE / share_id)
-
     share = {
         "id":          share_id,
         "label":       body["label"].strip(),
-        "unc":         f"//{unc}",
+        "unc":         unc,
         "username":    body["username"].strip(),
         "password":    body["password"],
         "domain":      body.get("domain", "").strip(),
         "smb_vers":    body.get("smb_vers", "3.0").strip() or "3.0",
-        "mount_point": mp,
+        "mount_point": str(MOUNT_BASE / share_id),
         "mounted":     False,
         "error":       None,
     }
@@ -414,49 +422,42 @@ def add_share():
     save_shares(shares)
 
     return jsonify({
-        "id":      share_id,
-        "label":   share["label"],
-        "unc":     share["unc"],
-        "mounted": ok,
-        "error":   err if not ok else None,
+        "id": share_id, "label": share["label"],
+        "unc": share["unc"], "mounted": ok,
+        "error": err if not ok else None,
     }), 201
-
 
 @app.route("/api/shares/<share_id>", methods=["PUT"])
 def update_share(share_id):
-    """Update credentials / label for an existing share and remount."""
     body   = request.get_json(force=True)
     idx, s = find_share(share_id)
     if s is None:
         return jsonify({"error": "Share not found"}), 404
 
     shares = load_shares()
-
-    # Unmount first
     unmount_share(s["mount_point"])
 
-    # Apply updates (password optional — keep existing if not provided)
     if body.get("label"):    shares[idx]["label"]    = body["label"].strip()
     if body.get("username"): shares[idx]["username"]  = body["username"].strip()
     if body.get("password"): shares[idx]["password"]  = body["password"]
     if body.get("domain") is not None:
                              shares[idx]["domain"]    = body["domain"].strip()
     if body.get("smb_vers"): shares[idx]["smb_vers"]  = body["smb_vers"].strip()
+    if body.get("unc"):
+        try:
+            shares[idx]["unc"] = normalise_unc(body["unc"])
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
 
     ok, err = mount_share(shares[idx])
     shares[idx]["mounted"] = ok
     shares[idx]["error"]   = err if not ok else None
     save_shares(shares)
 
-    return jsonify({
-        "id": share_id, "mounted": ok,
-        "error": err if not ok else None,
-    })
-
+    return jsonify({"id": share_id, "mounted": ok, "error": err if not ok else None})
 
 @app.route("/api/shares/<share_id>", methods=["DELETE"])
 def remove_share(share_id):
-    """Unmount and remove a share."""
     idx, s = find_share(share_id)
     if s is None:
         return jsonify({"error": "Share not found"}), 404
@@ -472,10 +473,8 @@ def remove_share(share_id):
     save_shares(shares)
     return jsonify({"deleted": share_id})
 
-
 @app.route("/api/shares/<share_id>/remount", methods=["POST"])
 def remount_share(share_id):
-    """Force-remount a share (useful after a network blip)."""
     idx, s = find_share(share_id)
     if s is None:
         return jsonify({"error": "Share not found"}), 404
@@ -490,14 +489,10 @@ def remount_share(share_id):
 
     return jsonify({"mounted": ok, "error": err if not ok else None})
 
-
-# ── Scan ─────────────────────────────────────────────────────
-
 @app.route("/api/scan")
 def scan():
-    """Scan all mounted shares and return the full report."""
-    shares  = load_shares()
-    results = []
+    shares    = load_shares()
+    results   = []
     all_files = []
 
     for s in shares:
@@ -517,11 +512,8 @@ def scan():
         r = scan_folder(s)
         results.append(r)
         if r["status"] == "ok":
-            all_files.extend(
-                scan_vbk_files(s["mount_point"])
-            )
+            all_files.extend(scan_vbk_files(s["mount_point"]))
 
-    # Cross-folder true duplicates
     cross_dupes = []
     if len(shares) > 1 and all_files:
         all_true = find_true_duplicates(all_files)
