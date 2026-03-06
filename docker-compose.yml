@@ -1,0 +1,86 @@
+version: "3.9"
+
+# ============================================================
+#  VBK Backup Monitor — docker-compose.yml  (HTTPS)
+#
+#  QUICK START:
+#    1. Copy your certificate files into ./certs/
+#         certs/server.crt   (full chain: your cert + intermediates)
+#         certs/server.key   (private key)
+#    2. Run:  docker compose up -d --build
+#    3. Open: https://your-domain.com
+#    4. Go to the ⚙ Shares tab to add your Windows shared folders
+#
+#  Shares are added, mounted, and managed from the browser UI.
+#  Credentials are stored encrypted in the 'backup-data' volume.
+# ============================================================
+
+services:
+
+  # ── Python/Flask API ──────────────────────────────────────
+  backend:
+    build: ./backend
+    container_name: backup-monitor-api
+    restart: unless-stopped
+
+    # Required so the container can call mount/umount for CIFS
+    privileged: true
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+
+    environment:
+      # Staleness thresholds (days)
+      STALE_WARNING_DAYS:  "7"
+      STALE_CRITICAL_DAYS: "14"
+
+      # % size change to flag as Growing/Shrinking
+      TREND_THRESHOLD_PCT: "5"
+
+      # Where encrypted share config is stored (inside container)
+      DATA_DIR:   /data
+
+      # Where shares are mounted inside the container
+      MOUNT_BASE: /mnt/shares
+
+    volumes:
+      # Persistent encrypted storage for share credentials
+      - backup-data:/data
+
+      # Mount namespace must be shared so CIFS mounts are visible
+      # (required on some Linux distros — safe to leave in place)
+      - /proc/mounts:/proc/mounts:ro
+
+    expose:
+      - "5000"
+    networks:
+      - monitor-net
+
+  # ── React frontend (nginx, HTTPS) ────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: ""
+    container_name: backup-monitor-ui
+    restart: unless-stopped
+    ports:
+      - "80:80"     # HTTP  → redirects to HTTPS automatically
+      - "443:443"   # HTTPS → dashboard
+    volumes:
+      - ./certs/server.crt:/etc/nginx/certs/server.crt:ro
+      - ./certs/server.key:/etc/nginx/certs/server.key:ro
+    depends_on:
+      - backend
+    networks:
+      - monitor-net
+
+networks:
+  monitor-net:
+    driver: bridge
+
+volumes:
+  # Named volume — persists encrypted credentials across container restarts
+  backup-data:
+    driver: local
