@@ -24,11 +24,12 @@ services:
     restart: unless-stopped
 
     # Required so the container can call mount/umount for CIFS
-    privileged: true
     cap_add:
       - SYS_ADMIN
+      - DAC_READ_SEARCH
     security_opt:
       - apparmor:unconfined
+      - seccomp:unconfined
 
     environment:
       # Staleness thresholds (days)
@@ -50,7 +51,7 @@ services:
 
       # Mount namespace must be shared so CIFS mounts are visible
       # (required on some Linux distros — safe to leave in place)
-      - /proc/mounts:/proc/mounts:ro
+     # - /proc/mounts:/proc/mounts:ro
 
     expose:
       - "5000"
@@ -66,8 +67,8 @@ services:
     container_name: backup-monitor-ui
     restart: unless-stopped
     ports:
-      - "80:80"     # HTTP  → redirects to HTTPS automatically
-      - "443:443"   # HTTPS → dashboard
+     # - "8080:80"     # HTTP  → redirects to HTTPS automatically
+      - "4443:443"   # HTTPS → dashboard
     volumes:
       - ./certs/server.crt:/etc/nginx/certs/server.crt:ro
       - ./certs/server.key:/etc/nginx/certs/server.key:ro
